@@ -228,6 +228,14 @@ func serve(log *slog.Logger) error {
 
 	li, x := newProviders(pub, &http.Client{Timeout: 30 * time.Second})
 	s := &server.Server{Store: st, Sealer: sealer, PublicURL: pub, Log: log, LinkedIn: li, X: x}
+	hook, err := webhookFromEnv()
+	if err != nil {
+		return err
+	}
+	if hook != nil {
+		s.Webhook = hook
+		st.Events = true
+	}
 	if !li.Configured() && !x.Configured() {
 		log.Warn("no provider configured: set LINKEDIN_CLIENT_ID/SECRET and/or X_CONSUMER_KEY/SECRET (run `socialflow-lite doctor`)")
 	}
@@ -239,6 +247,7 @@ func serve(log *slog.Logger) error {
 		defer close(schedulerDone)
 		s.RunScheduler(ctx, 20*time.Second)
 	}()
+	go s.RunWebhooks(ctx, 10*time.Second)
 
 	srv := &http.Server{
 		Addr:              ":" + env("PORT", "8080"),
@@ -254,7 +263,7 @@ func serve(log *slog.Logger) error {
 		_ = srv.Shutdown(shutdown)
 	}()
 	log.Info("socialflow-lite listening", "addr", srv.Addr, "public_url", pub,
-		"linkedin", li.Configured(), "x", x.Configured(),
+		"linkedin", li.Configured(), "x", x.Configured(), "webhook", hook != nil,
 		"linkedin_redirect_url", li.RedirectURL, "x_callback_url", x.CallbackURL)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -266,4 +275,21 @@ func serve(log *slog.Logger) error {
 		log.Warn("scheduler still publishing at shutdown; interrupted posts will be marked for review on restart")
 	}
 	return nil
+}
+
+// webhookFromEnv reads WEBHOOK_URL and WEBHOOK_SECRET. Both or neither: a URL without a secret
+// would send unsigned events, which a receiver cannot tell from forged ones.
+func webhookFromEnv() (*server.Webhook, error) {
+	u, secret := strings.TrimSpace(env("WEBHOOK_URL", "")), strings.TrimSpace(env("WEBHOOK_SECRET", ""))
+	if u == "" && secret == "" {
+		return nil, nil
+	}
+	if u == "" || len(secret) < 32 {
+		return nil, errors.New("set WEBHOOK_URL together with WEBHOOK_SECRET (at least 32 characters; `openssl rand -hex 32`)")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return nil, errors.New("WEBHOOK_URL must be an http(s) URL")
+	}
+	return &server.Webhook{URL: u, Secret: secret, HTTP: &http.Client{Timeout: 15 * time.Second}}, nil
 }

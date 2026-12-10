@@ -152,7 +152,7 @@ func (s *Server) RunScheduler(ctx context.Context, every time.Duration) {
 	var lastRenew time.Time
 	for {
 		if time.Since(lastRenew) >= renewEvery {
-			s.RenewTokens(ctx, time.Now())
+			s.hourly(ctx, time.Now())
 			lastRenew = time.Now()
 		}
 		s.Tick(ctx)

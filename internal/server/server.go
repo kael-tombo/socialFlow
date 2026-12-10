@@ -33,6 +33,8 @@ type Server struct {
 	X         *providers.X
 	PublicURL string
 	Log       *slog.Logger
+	// Webhook is nil unless WEBHOOK_URL is set.
+	Webhook *Webhook
 }
 
 func (s *Server) Handler() http.Handler {

@@ -104,6 +104,34 @@ can only be connected by a person through the `connect_url`.
 ask which accounts are connected or what happened to a post; publishing, scheduling and cancelling ask you every
 time, and disconnecting is denied. See [opencode/README.md](opencode/README.md).
 
+## Webhooks
+
+Set `WEBHOOK_URL` and `WEBHOOK_SECRET` (at least 32 characters, `openssl rand -hex 32`) and Lite tells that endpoint
+what happened, instead of the caller polling. Both or neither: Lite refuses to start with only one. For Banyan, the
+URL is `https://<banyan>/api/webhooks/socialflow` and the same secret goes in Banyan's `SOCIALFLOW_WEBHOOK_SECRET`.
+
+| Event | When |
+| --- | --- |
+| `social.content.published` | A post was confirmed by the platform (now, scheduled, or a resumed thread) |
+| `social.content.failed` | A post ended failed, including `outcome_unknown` after an interrupted publish |
+| `social.account.reconnect_required` | An active account's token was rejected or expired; sent once per change |
+| `social.account.expiring` | A token ends within 7 days and cannot be renewed by then; sent once per expiry |
+
+Each request is a JSON envelope `{id, type, schema_version, occurred_at, source, tenant, correlation_id, subject,
+data}`; `tenant` is the organisation, `correlation_id` the post's `Idempotency-Key`. Headers:
+
+```
+X-SocialFlow-Event-Id:  evt_…
+X-SocialFlow-Timestamp: <unix seconds>
+X-SocialFlow-Signature: v1=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+```
+
+Verify the signature over the raw body, refuse old timestamps, and dedupe on the event id: delivery is at least once.
+Treat an event as a reason to re-read the post (`GET /v1/posts/:id`), not as the record itself. Events are written in
+the same transaction as the change they report, retried with backoff (30 s doubling, capped at 6 h) on any non-2xx,
+and kept as dead after 10 attempts. Delivered events are pruned after 30 days. Without `WEBHOOK_URL`, no events are
+written.
+
 ## Set up the developer consoles
 
 Set `PUBLIC_URL` and `ENCRYPTION_KEY`, then run:
