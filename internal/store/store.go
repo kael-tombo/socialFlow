@@ -52,7 +52,50 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrating: %w", err)
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.migrate(); err != nil {
+		return nil, fmt.Errorf("migrating: %w", err)
+	}
+	return st, nil
+}
+
+// migrate adds what later versions need to a database created by an earlier one. Each step checks
+// before it changes anything, so it is safe to run on every start.
+func (s *Store) migrate() error {
+	for _, c := range []struct{ table, column, def string }{
+		// A LinkedIn refresh token (sealed) and when it stops working; only apps LinkedIn has
+		// approved for programmatic refresh receive one.
+		{"accounts", "refresh_token", "TEXT"},
+		{"accounts", "refresh_expires_at", "TEXT"},
+	} {
+		if err := s.addColumn(c.table, c.column, c.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) addColumn(table, column, def string) error {
+	rows, err := s.db.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -165,18 +208,34 @@ func (s *Store) UseSession(ctx context.Context, id string) (bool, error) {
 type Account struct {
 	ID, OrgID, Platform, ExternalID, Handle, Status, SealedToken string
 	TokenExpiresAt                                               *time.Time
+	// SealedRefresh is empty unless the platform issued a refresh token.
+	SealedRefresh    string
+	RefreshExpiresAt *time.Time
 }
 
-const accountCols = `id, org_id, platform, external_id, handle, status, token, token_expires_at`
+// Renewable reports whether the access token can be renewed without the member, through t.
+func (a Account) Renewable(t time.Time) bool {
+	return a.SealedRefresh != "" && (a.RefreshExpiresAt == nil || t.Before(*a.RefreshExpiresAt))
+}
+
+const accountCols = `id, org_id, platform, external_id, handle, status, token, token_expires_at, refresh_token, refresh_expires_at`
 
 func scanAccount(sc interface{ Scan(...any) error }) (Account, error) {
 	var a Account
-	var token, exp sql.NullString
-	if err := sc.Scan(&a.ID, &a.OrgID, &a.Platform, &a.ExternalID, &a.Handle, &a.Status, &token, &exp); err != nil {
+	var token, exp, refresh, refreshExp sql.NullString
+	if err := sc.Scan(&a.ID, &a.OrgID, &a.Platform, &a.ExternalID, &a.Handle, &a.Status, &token, &exp, &refresh, &refreshExp); err != nil {
 		return a, err
 	}
 	a.SealedToken, a.TokenExpiresAt = token.String, parseTime(exp)
+	a.SealedRefresh, a.RefreshExpiresAt = refresh.String, parseTime(refreshExp)
 	return a, nil
+}
+
+func optTime(t time.Time) sql.NullString {
+	if t.IsZero() {
+		return sql.NullString{}
+	}
+	return ns(t.UTC().Format(time.RFC3339Nano))
 }
 
 // UpsertAccount stores (or reconnects) an account and returns it.
@@ -189,7 +248,8 @@ func (s *Store) UpsertAccount(ctx context.Context, orgID, platform, externalID, 
 	_, err := s.db.ExecContext(ctx, `INSERT INTO accounts (id, org_id, platform, external_id, handle, status, token, token_expires_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
 		ON CONFLICT (org_id, platform, external_id) DO UPDATE SET handle = excluded.handle, status = 'active',
-		token = excluded.token, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at`,
+		token = excluded.token, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at,
+		refresh_token = NULL, refresh_expires_at = NULL`,
 		RandomID("acc_"), orgID, platform, externalID, handle, sealedToken, ns(exp), t, t)
 	if err != nil {
 		return Account{}, err
@@ -222,11 +282,45 @@ func (s *Store) Accounts(ctx context.Context, orgID string) ([]Account, error) {
 	return out, rows.Err()
 }
 
+// SetRefresh records the refresh token a connection came with (sealed), or clears it when sealed is "".
+func (s *Store) SetRefresh(ctx context.Context, id, sealedRefresh string, expiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET refresh_token = ?, refresh_expires_at = ?, updated_at = ? WHERE id = ?`,
+		ns(sealedRefresh), optTime(expiresAt), now(), id)
+	return err
+}
+
+// RenewToken stores a renewed access token, and the refresh token that came with it. It never
+// revives an account that was disconnected meanwhile.
+func (s *Store) RenewToken(ctx context.Context, id, sealedToken string, expiresAt time.Time, sealedRefresh string, refreshExpiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET token = ?, token_expires_at = ?, refresh_token = ?, refresh_expires_at = ?, updated_at = ?
+		WHERE id = ? AND status = 'active'`, sealedToken, optTime(expiresAt), ns(sealedRefresh), optTime(refreshExpiresAt), now(), id)
+	return err
+}
+
+// AccountsToRenew lists active accounts holding a refresh token whose access token expires before t.
+func (s *Store) AccountsToRenew(ctx context.Context, before time.Time) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+accountCols+` FROM accounts WHERE status = 'active' AND refresh_token IS NOT NULL
+		AND token_expires_at IS NOT NULL AND token_expires_at < ? ORDER BY token_expires_at LIMIT 100`, before.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // SetAccountStatus changes status; "revoked" also wipes the token.
 func (s *Store) SetAccountStatus(ctx context.Context, id, status string) error {
 	q := `UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?`
 	if status == "revoked" {
-		q = `UPDATE accounts SET status = ?, updated_at = ?, token = NULL, token_expires_at = NULL WHERE id = ?`
+		q = `UPDATE accounts SET status = ?, updated_at = ?, token = NULL, token_expires_at = NULL, refresh_token = NULL, refresh_expires_at = NULL WHERE id = ?`
 	}
 	_, err := s.db.ExecContext(ctx, q, status, now(), id)
 	return err

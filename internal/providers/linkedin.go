@@ -51,32 +51,64 @@ func (l *LinkedIn) AuthURL(state string) string {
 	return l.authBase() + "/oauth/v2/authorization?" + q.Encode()
 }
 
-// Exchange trades the authorization code for an access token.
-func (l *LinkedIn) Exchange(ctx context.Context, code string) (token string, expiresAt time.Time, err error) {
-	form := url.Values{
+// Grant is what LinkedIn's token endpoint returns. RefreshToken is empty unless LinkedIn has
+// approved the app for programmatic refresh tokens (Marketing Developer Platform partners); a
+// self-serve "Share on LinkedIn" app gets none, and its members reconnect when the token expires.
+type Grant struct {
+	AccessToken      string
+	ExpiresAt        time.Time
+	RefreshToken     string
+	RefreshExpiresAt time.Time
+}
+
+// Exchange trades the authorization code for an access token (and a refresh token, if issued).
+func (l *LinkedIn) Exchange(ctx context.Context, code string) (Grant, error) {
+	return l.token(ctx, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {l.RedirectURL},
 		"client_id":     {l.ClientID},
 		"client_secret": {l.ClientSecret},
-	}
+	})
+}
+
+// Refresh trades a refresh token for a new access token, without the member
+// (learn.microsoft.com/linkedin/shared/authentication/programmatic-refresh-tokens). LinkedIn answers
+// an expired or revoked refresh token with 400, which arrives here as a validation error.
+func (l *LinkedIn) Refresh(ctx context.Context, refreshToken string) (Grant, error) {
+	return l.token(ctx, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"client_id":     {l.ClientID},
+		"client_secret": {l.ClientSecret},
+	})
+}
+
+func (l *LinkedIn) token(ctx context.Context, form url.Values) (Grant, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, l.authBase()+"/oauth/v2/accessToken", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	body, _, err := do(l.HTTP, req, "LinkedIn")
 	if err != nil {
-		return "", time.Time{}, err
+		return Grant{}, err
 	}
 	var r struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
+		AccessToken           string `json:"access_token"`
+		ExpiresIn             int    `json:"expires_in"`
+		RefreshToken          string `json:"refresh_token"`
+		RefreshTokenExpiresIn int    `json:"refresh_token_expires_in"`
 	}
 	if json.Unmarshal(body, &r) != nil || r.AccessToken == "" {
-		return "", time.Time{}, Errf(CodeAuthFailed, "LinkedIn returned no access token")
+		return Grant{}, Errf(CodeAuthFailed, "LinkedIn returned no access token")
 	}
+	g := Grant{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken}
+	now := time.Now().UTC()
 	if r.ExpiresIn > 0 {
-		expiresAt = time.Now().UTC().Add(time.Duration(r.ExpiresIn) * time.Second)
+		g.ExpiresAt = now.Add(time.Duration(r.ExpiresIn) * time.Second)
 	}
-	return r.AccessToken, expiresAt, nil
+	if r.RefreshToken != "" && r.RefreshTokenExpiresIn > 0 {
+		g.RefreshExpiresAt = now.Add(time.Duration(r.RefreshTokenExpiresIn) * time.Second)
+	}
+	return g, nil
 }
 
 // Me reads the member's OpenID profile.

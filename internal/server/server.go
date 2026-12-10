@@ -352,7 +352,7 @@ func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
 
 	// A post scheduled after the token expires would be accepted now and fail unseen later. Say so now,
 	// while there is time to reconnect.
-	if scheduledAt != nil && expiredBy(account, *scheduledAt) {
+	if scheduledAt != nil && expiredBy(account, *scheduledAt) && !account.Renewable(*scheduledAt) {
 		writeErr(w, 409, providers.CodeAuthFailed, "The "+body.Channel+" connection expires on "+account.TokenExpiresAt.UTC().Format("2006-01-02")+", before this post's scheduled time. Reconnect the account, then schedule the post.")
 		return
 	}
@@ -560,17 +560,17 @@ func (s *Server) linkedInCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	token, expires, err := s.LinkedIn.Exchange(ctx, q.Get("code"))
+	grant, err := s.LinkedIn.Exchange(ctx, q.Get("code"))
 	var profile providers.Profile
 	if err == nil {
-		profile, err = s.LinkedIn.Me(ctx, token)
+		profile, err = s.LinkedIn.Me(ctx, grant.AccessToken)
 	}
 	if err != nil {
 		s.Log.Warn("linkedin connect failed", "err", err)
 		renderPage(w, 502, "LinkedIn connection failed", "LinkedIn did not complete the sign-in. Start again from the app.")
 		return
 	}
-	s.finishConnect(w, r.Context(), cs, "linkedin", profile, token, expires)
+	s.finishConnect(w, r.Context(), cs, "linkedin", profile, grant)
 }
 
 func (s *Server) xCallback(w http.ResponseWriter, r *http.Request) {
@@ -605,13 +605,20 @@ func (s *Server) xCallback(w http.ResponseWriter, r *http.Request) {
 		renderPage(w, 502, "X connection failed", "X did not complete the sign-in. Start again from the app.")
 		return
 	}
-	s.finishConnect(w, r.Context(), cs, "x", profile, tok+"|"+sec, time.Time{})
+	s.finishConnect(w, r.Context(), cs, "x", profile, providers.Grant{AccessToken: tok + "|" + sec})
 }
 
-func (s *Server) finishConnect(w http.ResponseWriter, ctx context.Context, cs store.ConnectSession, platform string, p providers.Profile, token string, expires time.Time) {
-	sealed, err := s.Sealer.Seal(token)
+func (s *Server) finishConnect(w http.ResponseWriter, ctx context.Context, cs store.ConnectSession, platform string, p providers.Profile, g providers.Grant) {
+	sealed, err := s.Sealer.Seal(g.AccessToken)
+	var acc store.Account
 	if err == nil {
-		_, err = s.Store.UpsertAccount(ctx, cs.OrgID, platform, p.ID, p.Handle, sealed, expires)
+		acc, err = s.Store.UpsertAccount(ctx, cs.OrgID, platform, p.ID, p.Handle, sealed, g.ExpiresAt)
+	}
+	if err == nil && g.RefreshToken != "" {
+		var sealedRefresh string
+		if sealedRefresh, err = s.Sealer.Seal(g.RefreshToken); err == nil {
+			err = s.Store.SetRefresh(ctx, acc.ID, sealedRefresh, g.RefreshExpiresAt)
+		}
 	}
 	if err != nil {
 		s.Log.Error("saving account", "err", err)

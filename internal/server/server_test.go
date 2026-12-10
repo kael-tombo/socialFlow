@@ -31,6 +31,9 @@ type fake struct {
 	liStatus      int // when set, /rest/posts answers this status
 	liRetryAfter  string
 	onLIPost      func() // runs as LinkedIn receives a post
+	issueRefresh  bool   // the authorization-code grant also returns a refresh token
+	refreshStatus int    // when set, the refresh grant answers this status
+	refreshCalls  int
 }
 
 func (f *fake) handler(t *testing.T) http.Handler {
@@ -41,8 +44,26 @@ func (f *fake) handler(t *testing.T) http.Handler {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /oauth/v2/accessToken":
 			_ = r.ParseForm()
+			if strings.Contains(string(body), "grant_type=refresh_token") {
+				f.refreshCalls++
+				if f.refreshStatus != 0 {
+					w.WriteHeader(f.refreshStatus)
+					w.Write([]byte(`{"error":"invalid_request","error_description":"simulated"}`))
+					return
+				}
+				if !strings.Contains(string(body), "refresh_token=li-refresh") {
+					w.WriteHeader(400)
+					return
+				}
+				w.Write([]byte(`{"access_token":"li-token","expires_in":5184000,"refresh_token":"li-refresh","refresh_token_expires_in":31536000}`))
+				return
+			}
 			if !strings.Contains(string(body), "code=good-code") {
 				w.WriteHeader(400)
+				return
+			}
+			if f.issueRefresh {
+				w.Write([]byte(`{"access_token":"li-token","expires_in":5184000,"refresh_token":"li-refresh","refresh_token_expires_in":31536000}`))
 				return
 			}
 			w.Write([]byte(`{"access_token":"li-token","expires_in":5184000}`))

@@ -149,7 +149,12 @@ func (s *Server) RunScheduler(ctx context.Context, every time.Duration) {
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	var lastRenew time.Time
 	for {
+		if time.Since(lastRenew) >= renewEvery {
+			s.RenewTokens(ctx, time.Now())
+			lastRenew = time.Now()
+		}
 		s.Tick(ctx)
 		select {
 		case <-ctx.Done():
