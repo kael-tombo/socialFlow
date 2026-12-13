@@ -203,7 +203,7 @@ func TestInterruptedPostIsReportedFailedAfterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := e.srv.Store.Claim(ctx, post.ID, "scheduled"); err != nil || !ok {
+	if _, ok, err := e.srv.Store.Claim(ctx, post.ID, "scheduled"); err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
 	time.Sleep(2 * time.Millisecond)

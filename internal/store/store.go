@@ -428,20 +428,21 @@ func (s *Store) PostByIdemKey(ctx context.Context, orgID, key string) (Post, err
 	return p, err
 }
 
-// Claim moves a post to "queued" if it is in one of from; only one caller wins.
-func (s *Store) Claim(ctx context.Context, id string, from ...string) (bool, error) {
+// Claim moves a post to "queued" if it is in one of from; only one caller wins. It returns the row
+// as claimed: the caller's own copy may predate another attempt that posted part of a thread. A post
+// whose outcome is unknown is never claimed, because it may already be live.
+func (s *Store) Claim(ctx context.Context, id string, from ...string) (Post, bool, error) {
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(from)), ",")
 	args := []any{now(), id}
 	for _, f := range from {
 		args = append(args, f)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE posts SET status = 'queued', attempts = attempts + 1, updated_at = ?
-		WHERE id = ? AND status IN (`+ph+`)`, args...)
-	if err != nil {
-		return false, err
+	p, err := scanPost(s.db.QueryRowContext(ctx, `UPDATE posts SET status = 'queued', attempts = attempts + 1, updated_at = ?
+		WHERE id = ? AND status IN (`+ph+`) AND COALESCE(error_code, '') != 'outcome_unknown' RETURNING `+postCols, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Post{}, false, nil
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return p, err == nil, err
 }
 
 func (s *Store) SetExternalIDs(ctx context.Context, id string, ids []string) error {

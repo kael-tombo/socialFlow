@@ -144,7 +144,8 @@ func (x *X) PostThread(ctx context.Context, tok, sec string, parts, done []strin
 		ids = append(ids, r.Data.ID)
 		if progress != nil {
 			if err := progress(ids); err != nil {
-				return ids, Errf(CodeProviderUnavailable, "saving thread progress failed")
+				// This part is live but not on record, so a resume would post it again.
+				return ids, &Error{Code: CodeProviderUnavailable, Message: "posted " + strconv.Itoa(i+1) + " of " + strconv.Itoa(len(parts)) + " thread posts, then could not save progress", OutcomeUnknown: true}
 			}
 		}
 	}

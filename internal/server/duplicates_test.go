@@ -175,7 +175,7 @@ func TestCrashDuringScheduledPublishIsNotRepublished(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The process claims the post, then dies before recording anything.
-	if ok, err := e.srv.Store.Claim(ctx, post.ID, "scheduled"); err != nil || !ok {
+	if _, ok, err := e.srv.Store.Claim(ctx, post.ID, "scheduled"); err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
 	time.Sleep(2 * time.Millisecond)
@@ -308,4 +308,63 @@ func TestScheduledRetryDelayBacksOffAndHonorsTheProvider(t *testing.T) {
 func orgOf(t *testing.T, e *env) string {
 	t.Helper()
 	return e.call("GET", "/v1/me", e.key, nil, nil).body["organization_id"].(string)
+}
+
+// Two callers can hold the same failed post. The slower one acts on what it read before the faster
+// one changed it, so what matters is the row at the moment of the claim, not the caller's copy.
+
+func TestAStaleRetryDoesNotRepublishAnUnknownOutcome(t *testing.T) {
+	e := connectedEnv(t, "linkedin")
+	e.fake.liStatus = 503
+	body := map[string]string{"channel": "linkedin", "text": "stale"}
+	if r := e.call("POST", "/v1/posts", e.key, body, postKey("stale")); r.status != 502 {
+		t.Fatalf("setup: %d %s", r.status, r.raw)
+	}
+	ctx := context.Background()
+	stale, err := e.srv.Store.PostByIdemKey(ctx, orgOf(t, e), "stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Meanwhile another retry of the same key ended with nobody knowing whether it went out.
+	if err := e.srv.Store.MarkFailed(ctx, stale.ID, providers.CodeOutcomeUnknown, "may have gone out"); err != nil {
+		t.Fatal(err)
+	}
+	e.fake.liStatus = 0
+
+	got, err := e.srv.execute(ctx, stale, "pending", "failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.fake.linkedInPosts) != 0 {
+		t.Fatalf("republished a post that may already be live")
+	}
+	if got.Status != "failed" || got.ErrorCode != providers.CodeOutcomeUnknown {
+		t.Fatalf("want the stored outcome back, got %q %q", got.Status, got.ErrorCode)
+	}
+}
+
+func TestAStaleRetryResumesAThreadFromWhatIsStored(t *testing.T) {
+	e := connectedEnv(t, "x")
+	e.fake.failTweetCall = 1
+	body := map[string]string{"channel": "x", "text": "1/ One.\n\n2/ Two.\n\n3/ Three."}
+	if r := e.call("POST", "/v1/posts", e.key, body, postKey("stale-thread")); r.status != 502 {
+		t.Fatalf("setup: %d %s", r.status, r.raw)
+	}
+	ctx := context.Background()
+	stale, err := e.srv.Store.PostByIdemKey(ctx, orgOf(t, e), "stale-thread") // nothing posted yet
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another retry posts part 1, then fails on part 2 (provider calls 2 and 3).
+	e.fake.failTweetCall = 3
+	if r := e.call("POST", "/v1/posts", e.key, body, postKey("stale-thread")); r.status != 502 {
+		t.Fatalf("setup: %d %s", r.status, r.raw)
+	}
+
+	if _, err := e.srv.execute(ctx, stale, "pending", "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.fake.tweets); n != 3 {
+		t.Fatalf("want 3 tweets, got %d: a stale copy reposted a part already live", n)
+	}
 }
