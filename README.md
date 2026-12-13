@@ -29,7 +29,7 @@ git clone -b socialflow-lite --single-branch https://github.com/kael-tombo/socia
 | Idempotency: same `Idempotency-Key` never publishes twice from a known state; a failed thread resumes where it stopped; an unknown outcome stops for a person | LinkedIn token refresh for self-serve apps. LinkedIn issues refresh tokens only to apps it has approved (Marketing Developer Platform partners). Without one, member tokens last ~60 days, the account then shows `error` and must be reconnected, and a post scheduled past the expiry is refused when it is created. **With one**, Lite stores it encrypted and renews the access token in the week before it expires, hourly, with no member action |
 | Encrypt tokens at rest (AES-256-GCM); store only API-key hashes | Webhooks, inbox, comments, teams, billing, UI |
 
-Upstream is ~7,800 files across a Go server, a web app, mobile, CLI and docs. This is ~2,000 lines of Go (plus ~600 of tests).
+Upstream is ~7,800 files across a Go server, a web app, mobile, CLI and docs. This is ~3,500 lines of Go (plus ~1,750 of tests).
 
 ## API
 
@@ -146,9 +146,9 @@ It prints exactly what to enter in each console: the LinkedIn products, redirect
 
 - **X:** it requests a real OAuth 1.0a request token. That proves the API key and secret, that OAuth 1.0a is
   enabled, and that the callback URL is registered exactly as this service sends it.
-- **LinkedIn:** it exchanges a deliberately invalid code. LinkedIn answers `invalid_client` only when the client id
-  or secret is wrong, so any other refusal proves them. The redirect URL is confirmed the first time you connect
-  an account.
+- **LinkedIn:** it asks LinkedIn to introspect a token that does not exist. LinkedIn checks the app first, so
+  a complaint about the token itself proves the client id and secret. The redirect URL and products
+  are confirmed the first time you connect an account.
 
 `doctor` exits non-zero on any FAIL line.
 
@@ -167,6 +167,11 @@ client to it, then `keys revoke <key_id>` the old one.
 
 Or with Docker: `docker build -t socialflow-lite . && docker run --env-file .env -p 8080:8080 -v sfl-data:/data socialflow-lite`
 (then `docker run --rm --env-file .env -v sfl-data:/data socialflow-lite keys create "Banyan"`).
+
+**Run exactly one instance per database**, and stop the old one before starting the new one: on startup, any post still
+marked as being published is closed as interrupted. Give it time to finish a publish in progress when stopping
+(`docker stop -t 120`, or `stop_grace_period: 120s` in Compose). To back up, stop it and copy the database file. Keep
+`ENCRYPTION_KEY` somewhere else: the tokens in the backup are unreadable without it.
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
@@ -192,6 +197,12 @@ A provider whose credentials are missing is reported as `provider_unavailable` o
 3. Run the live smoke test (Banyan US-037): connect your own LinkedIn and X, publish one post and one 2-post
    thread, read them back with `GET /v1/posts/:id`. Use Banyan's `npm run smoke:socialflow` (`--connect linkedin|x`, then `--publish`).
 4. Only then set `SOCIALFLOW_VERIFIED=true` in Banyan.
+
+## Project documents
+
+[Current state and findings](docs/architecture/current-state.md) · [Target state](docs/architecture/target-state.md) ·
+[Integrations](docs/integrations/capability-matrix.md) · [Monid](docs/integrations/monid.md) · [Decisions](docs/adr/README.md) ·
+[Backlog](docs/user-stories/backlog.md) · [Worklog](worklog.md)
 
 ## Security notes
 
