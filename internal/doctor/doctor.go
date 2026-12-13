@@ -104,18 +104,15 @@ func Run(ctx context.Context, c Config) []Result {
 	return out
 }
 
-// checkLinkedIn exchanges a deliberately invalid code. LinkedIn rejects the
-// code either way, but says "invalid_client" only when the app credentials
-// are wrong — so any other rejection proves the client id and secret.
+// checkLinkedIn asks LinkedIn to introspect a token that does not exist. LinkedIn authenticates the
+// app first, so only a valid client id and secret get as far as "invalid_access_token". (The token
+// endpoint cannot tell: it refuses an invalid code before looking at the client.)
 func checkLinkedIn(ctx context.Context, c Config) (Status, string) {
 	base := strings.TrimRight(firstNonEmpty(c.LinkedIn.AuthBase, "https://www.linkedin.com"), "/")
-	form := url.Values{
-		"grant_type": {"authorization_code"}, "code": {"socialflow-lite-doctor"},
-		"redirect_uri": {c.LinkedIn.RedirectURL}, "client_id": {c.LinkedIn.ClientID}, "client_secret": {c.LinkedIn.ClientSecret},
-	}
+	form := url.Values{"token": {"socialflow-lite-doctor"}, "client_id": {c.LinkedIn.ClientID}, "client_secret": {c.LinkedIn.ClientSecret}}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/oauth/v2/accessToken", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/oauth/v2/introspectToken", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -125,13 +122,10 @@ func checkLinkedIn(ctx context.Context, c Config) (Status, string) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	text := strings.ToLower(string(body))
 	switch {
-	case strings.Contains(text, "invalid_client") || resp.StatusCode == http.StatusUnauthorized:
+	case strings.Contains(text, "invalid_client"): // also invalid_client_id
 		return Fail, "LinkedIn rejected the client id or secret (invalid_client). Copy them again from the app's Auth tab."
-	case resp.StatusCode >= 500:
-		return Warn, fmt.Sprintf("LinkedIn answered %d; try again later", resp.StatusCode)
-	case resp.StatusCode == http.StatusBadRequest:
-		return Pass, "client id and secret accepted (LinkedIn refused only the test code, as expected). " +
-			"The redirect URL itself is checked when you first connect an account."
+	case strings.Contains(text, "invalid_access_token") || resp.StatusCode == http.StatusOK:
+		return Pass, "client id and secret accepted. The redirect URL and products are checked when you first connect an account."
 	default:
 		return Warn, fmt.Sprintf("unexpected LinkedIn response %d; could not confirm the credentials", resp.StatusCode)
 	}

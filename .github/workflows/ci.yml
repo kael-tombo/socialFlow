@@ -23,3 +23,5 @@ jobs:
       # The race detector needs cgo, so it runs here rather than on every machine.
       - run: go test -race ./...
       - run: docker build -t socialflow-lite .
+      # The nonroot user must be able to create the database on a fresh named volume.
+      - run: docker run --rm -v sfl-ci:/data socialflow-lite keys create CI > /dev/null

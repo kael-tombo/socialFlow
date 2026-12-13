@@ -34,9 +34,13 @@ func find(rs []Result, name string) Result {
 
 func TestHealthyConfig(t *testing.T) {
 	c := cfg(t,
-		func(w http.ResponseWriter, _ *http.Request) {
+		func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/oauth/v2/introspectToken" { // the token endpoint answers the same whatever the client is
+				w.WriteHeader(401)
+				return
+			}
 			w.WriteHeader(400)
-			w.Write([]byte(`{"error":"invalid_request","error_description":"Unable to retrieve access token: authorization code not found"}`))
+			w.Write([]byte(`{"error":"invalid_access_token","error_description":"Unable to parse access token"}`)) // seen live 2026-12-14
 		},
 		func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte("oauth_token=t&oauth_token_secret=s&oauth_callback_confirmed=true"))
@@ -76,6 +80,17 @@ func TestWrongCredentials(t *testing.T) {
 	}
 	if !Failed(rs) {
 		t.Fatal("Failed must report the failure")
+	}
+}
+
+// LinkedIn answers an unknown client id with 400, not 401 (seen live 2026-12-14).
+func TestUnknownLinkedInClientID(t *testing.T) {
+	c := cfg(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(400)
+		w.Write([]byte(`{"error":"invalid_client_id","error_description":"The passed in client_id is invalid"}`))
+	}, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) })
+	if li := find(Run(context.Background(), c), "LinkedIn credentials"); li.Status != Fail {
+		t.Fatalf("an unknown client id must fail: %+v", li)
 	}
 }
 

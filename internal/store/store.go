@@ -17,7 +17,12 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	// Events turns on the webhook outbox. Off, state changes write no events, so an operator
+	// without a webhook endpoint does not accumulate rows nobody will send.
+	Events bool
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS organizations (
@@ -52,7 +57,55 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrating: %w", err)
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	if err := st.migrate(); err != nil {
+		return nil, fmt.Errorf("migrating: %w", err)
+	}
+	return st, nil
+}
+
+// migrate adds what later versions need to a database created by an earlier one. Each step checks
+// before it changes anything, so it is safe to run on every start.
+func (s *Store) migrate() error {
+	if _, err := s.db.Exec(eventsSchema); err != nil {
+		return err
+	}
+	for _, c := range []struct{ table, column, def string }{
+		// A LinkedIn refresh token (sealed) and when it stops working; only apps LinkedIn has
+		// approved for programmatic refresh receive one.
+		{"accounts", "refresh_token", "TEXT"},
+		{"accounts", "refresh_expires_at", "TEXT"},
+		// The token expiry already reported as social.account.expiring, so it is sent once.
+		{"accounts", "expiry_notified_for", "TEXT"},
+	} {
+		if err := s.addColumn(c.table, c.column, c.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) addColumn(table, column, def string) error {
+	rows, err := s.db.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -165,18 +218,34 @@ func (s *Store) UseSession(ctx context.Context, id string) (bool, error) {
 type Account struct {
 	ID, OrgID, Platform, ExternalID, Handle, Status, SealedToken string
 	TokenExpiresAt                                               *time.Time
+	// SealedRefresh is empty unless the platform issued a refresh token.
+	SealedRefresh    string
+	RefreshExpiresAt *time.Time
 }
 
-const accountCols = `id, org_id, platform, external_id, handle, status, token, token_expires_at`
+// Renewable reports whether the access token can be renewed without the member, through t.
+func (a Account) Renewable(t time.Time) bool {
+	return a.SealedRefresh != "" && (a.RefreshExpiresAt == nil || t.Before(*a.RefreshExpiresAt))
+}
+
+const accountCols = `id, org_id, platform, external_id, handle, status, token, token_expires_at, refresh_token, refresh_expires_at`
 
 func scanAccount(sc interface{ Scan(...any) error }) (Account, error) {
 	var a Account
-	var token, exp sql.NullString
-	if err := sc.Scan(&a.ID, &a.OrgID, &a.Platform, &a.ExternalID, &a.Handle, &a.Status, &token, &exp); err != nil {
+	var token, exp, refresh, refreshExp sql.NullString
+	if err := sc.Scan(&a.ID, &a.OrgID, &a.Platform, &a.ExternalID, &a.Handle, &a.Status, &token, &exp, &refresh, &refreshExp); err != nil {
 		return a, err
 	}
 	a.SealedToken, a.TokenExpiresAt = token.String, parseTime(exp)
+	a.SealedRefresh, a.RefreshExpiresAt = refresh.String, parseTime(refreshExp)
 	return a, nil
+}
+
+func optTime(t time.Time) sql.NullString {
+	if t.IsZero() {
+		return sql.NullString{}
+	}
+	return ns(t.UTC().Format(time.RFC3339Nano))
 }
 
 // UpsertAccount stores (or reconnects) an account and returns it.
@@ -189,7 +258,8 @@ func (s *Store) UpsertAccount(ctx context.Context, orgID, platform, externalID, 
 	_, err := s.db.ExecContext(ctx, `INSERT INTO accounts (id, org_id, platform, external_id, handle, status, token, token_expires_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
 		ON CONFLICT (org_id, platform, external_id) DO UPDATE SET handle = excluded.handle, status = 'active',
-		token = excluded.token, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at`,
+		token = excluded.token, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at,
+		refresh_token = NULL, refresh_expires_at = NULL`,
 		RandomID("acc_"), orgID, platform, externalID, handle, sealedToken, ns(exp), t, t)
 	if err != nil {
 		return Account{}, err
@@ -222,14 +292,68 @@ func (s *Store) Accounts(ctx context.Context, orgID string) ([]Account, error) {
 	return out, rows.Err()
 }
 
-// SetAccountStatus changes status; "revoked" also wipes the token.
-func (s *Store) SetAccountStatus(ctx context.Context, id, status string) error {
-	q := `UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?`
-	if status == "revoked" {
-		q = `UPDATE accounts SET status = ?, updated_at = ?, token = NULL, token_expires_at = NULL WHERE id = ?`
-	}
-	_, err := s.db.ExecContext(ctx, q, status, now(), id)
+// SetRefresh records the refresh token a connection came with (sealed), or clears it when sealed is "".
+func (s *Store) SetRefresh(ctx context.Context, id, sealedRefresh string, expiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET refresh_token = ?, refresh_expires_at = ?, updated_at = ? WHERE id = ?`,
+		ns(sealedRefresh), optTime(expiresAt), now(), id)
 	return err
+}
+
+// RenewToken stores a renewed access token, and the refresh token that came with it. It never
+// revives an account that was disconnected meanwhile.
+func (s *Store) RenewToken(ctx context.Context, id, sealedToken string, expiresAt time.Time, sealedRefresh string, refreshExpiresAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE accounts SET token = ?, token_expires_at = ?, refresh_token = ?, refresh_expires_at = ?, updated_at = ?
+		WHERE id = ? AND status = 'active'`, sealedToken, optTime(expiresAt), ns(sealedRefresh), optTime(refreshExpiresAt), now(), id)
+	return err
+}
+
+// AccountsToRenew lists active accounts holding a refresh token whose access token expires before t.
+func (s *Store) AccountsToRenew(ctx context.Context, before time.Time) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+accountCols+` FROM accounts WHERE status = 'active' AND refresh_token IS NOT NULL
+		AND token_expires_at IS NOT NULL AND token_expires_at < ? ORDER BY token_expires_at LIMIT 100`, before.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SetAccountStatus changes status; "revoked" also wipes the token.
+// An active account turning to "error" emits social.account.reconnect_required once. Revoking is
+// always asked for by the API caller, which therefore needs no event.
+func (s *Store) SetAccountStatus(ctx context.Context, id, status string) error {
+	q := `UPDATE accounts SET status = ?, updated_at = ? WHERE id = ? AND status != ?`
+	if status == "revoked" {
+		q = `UPDATE accounts SET status = ?, updated_at = ?, token = NULL, token_expires_at = NULL, refresh_token = NULL, refresh_expires_at = NULL WHERE id = ? AND status != ?`
+	}
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var previous string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM accounts WHERE id = ?`, id).Scan(&previous); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, q, status, now(), id, status); err != nil {
+			return err
+		}
+		if status != "error" || previous != "active" {
+			return nil
+		}
+		a, err := scanAccount(tx.QueryRowContext(ctx, `SELECT `+accountCols+` FROM accounts WHERE id = ?`, id))
+		if err != nil {
+			return err
+		}
+		return s.accountEvent(ctx, tx, a, EventAccountReconnect)
+	})
 }
 
 // ───────── posts ─────────
@@ -304,20 +428,21 @@ func (s *Store) PostByIdemKey(ctx context.Context, orgID, key string) (Post, err
 	return p, err
 }
 
-// Claim moves a post to "queued" if it is in one of from; only one caller wins.
-func (s *Store) Claim(ctx context.Context, id string, from ...string) (bool, error) {
+// Claim moves a post to "queued" if it is in one of from; only one caller wins. It returns the row
+// as claimed: the caller's own copy may predate another attempt that posted part of a thread. A post
+// whose outcome is unknown is never claimed, because it may already be live.
+func (s *Store) Claim(ctx context.Context, id string, from ...string) (Post, bool, error) {
 	ph := strings.TrimSuffix(strings.Repeat("?,", len(from)), ",")
 	args := []any{now(), id}
 	for _, f := range from {
 		args = append(args, f)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE posts SET status = 'queued', attempts = attempts + 1, updated_at = ?
-		WHERE id = ? AND status IN (`+ph+`)`, args...)
-	if err != nil {
-		return false, err
+	p, err := scanPost(s.db.QueryRowContext(ctx, `UPDATE posts SET status = 'queued', attempts = attempts + 1, updated_at = ?
+		WHERE id = ? AND status IN (`+ph+`) AND COALESCE(error_code, '') != 'outcome_unknown' RETURNING `+postCols, args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Post{}, false, nil
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return p, err == nil, err
 }
 
 func (s *Store) SetExternalIDs(ctx context.Context, id string, ids []string) error {
@@ -329,15 +454,24 @@ func (s *Store) SetExternalIDs(ctx context.Context, id string, ids []string) err
 func (s *Store) MarkPublished(ctx context.Context, id, url string, ids []string) error {
 	raw, _ := json.Marshal(ids)
 	t := now()
-	_, err := s.db.ExecContext(ctx, `UPDATE posts SET status = 'published', url = ?, external_ids = ?, error_code = NULL,
-		error_message = NULL, published_at = ?, updated_at = ? WHERE id = ?`, ns(url), string(raw), t, t, id)
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE posts SET status = 'published', url = ?, external_ids = ?, error_code = NULL,
+		error_message = NULL, published_at = ?, updated_at = ? WHERE id = ?`, ns(url), string(raw), t, t, id); err != nil {
+			return err
+		}
+		return s.postEvent(ctx, tx, id, EventPostPublished)
+	})
 }
 
+// MarkFailed records a final failure. (A transient failure on a scheduled post is Reschedule.)
 func (s *Store) MarkFailed(ctx context.Context, id, code, message string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE posts SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?`,
-		code, message, now(), id)
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE posts SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?`,
+			code, message, now(), id); err != nil {
+			return err
+		}
+		return s.postEvent(ctx, tx, id, EventPostFailed)
+	})
 }
 
 // Reschedule puts a post back on the schedule after a transient failure, keeping the reason visible.
@@ -371,13 +505,36 @@ func (s *Store) DuePosts(ctx context.Context, at time.Time) ([]Post, error) {
 // account and decides. Posts whose outcome is known never stay queued.
 func (s *Store) RecoverStuck(ctx context.Context, olderThan time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-olderThan).Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx, `UPDATE posts SET status = 'failed', error_code = 'outcome_unknown',
+	var n int64
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM posts WHERE status = 'queued' AND updated_at < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `UPDATE posts SET status = 'failed', error_code = 'outcome_unknown',
 		error_message = 'Publishing was interrupted: it may have gone out. Check the account; to send it again, use a new Idempotency-Key', updated_at = ?
-		WHERE status = 'queued' AND updated_at < ?`, now(), cutoff)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+		WHERE id = ?`, now(), id); err != nil {
+				return err
+			}
+			if err := s.postEvent(ctx, tx, id, EventPostFailed); err != nil {
+				return err
+			}
+		}
+		n = int64(len(ids))
+		return nil
+	})
+	return n, err
 }
 
 // ───────── key management ─────────

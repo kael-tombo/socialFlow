@@ -26,10 +26,10 @@ git clone -b socialflow-lite --single-branch https://github.com/kael-tombo/socia
 | Connect X accounts (OAuth 1.0a user context) | Instagram, TikTok, YouTube, Facebook, Threads, … |
 | Publish text posts; X threads (Banyan's `1/ … 2/ …` format) | Images, video, documents, polls |
 | Schedule posts (`scheduled_at`), published by an in-process scheduler | Analytics — `GET /posts/:id/analytics` honestly answers `not_found` |
-| Idempotency: same `Idempotency-Key` never publishes twice from a known state; a failed thread resumes where it stopped; an unknown outcome stops for a person | LinkedIn token refresh (member tokens last ~60 days; the account then shows `error` and must be reconnected; a post scheduled past the expiry is refused when it is created) |
+| Idempotency: same `Idempotency-Key` never publishes twice from a known state; a failed thread resumes where it stopped; an unknown outcome stops for a person | LinkedIn token refresh for self-serve apps. LinkedIn issues refresh tokens only to apps it has approved (Marketing Developer Platform partners). Without one, member tokens last ~60 days, the account then shows `error` and must be reconnected, and a post scheduled past the expiry is refused when it is created. **With one**, Lite stores it encrypted and renews the access token in the week before it expires, hourly, with no member action |
 | Encrypt tokens at rest (AES-256-GCM); store only API-key hashes | Webhooks, inbox, comments, teams, billing, UI |
 
-Upstream is ~7,800 files across a Go server, a web app, mobile, CLI and docs. This is ~2,000 lines of Go (plus ~600 of tests).
+Upstream is ~7,800 files across a Go server, a web app, mobile, CLI and docs. This is ~3,500 lines of Go (plus ~1,750 of tests).
 
 ## API
 
@@ -104,6 +104,34 @@ can only be connected by a person through the `connect_url`.
 ask which accounts are connected or what happened to a post; publishing, scheduling and cancelling ask you every
 time, and disconnecting is denied. See [opencode/README.md](opencode/README.md).
 
+## Webhooks
+
+Set `WEBHOOK_URL` and `WEBHOOK_SECRET` (at least 32 characters, `openssl rand -hex 32`) and Lite tells that endpoint
+what happened, instead of the caller polling. Both or neither: Lite refuses to start with only one. For Banyan, the
+URL is `https://<banyan>/api/webhooks/socialflow` and the same secret goes in Banyan's `SOCIALFLOW_WEBHOOK_SECRET`.
+
+| Event | When |
+| --- | --- |
+| `social.content.published` | A post was confirmed by the platform (now, scheduled, or a resumed thread) |
+| `social.content.failed` | A post ended failed, including `outcome_unknown` after an interrupted publish |
+| `social.account.reconnect_required` | An active account's token was rejected or expired; sent once per change |
+| `social.account.expiring` | A token ends within 7 days and cannot be renewed by then; sent once per expiry |
+
+Each request is a JSON envelope `{id, type, schema_version, occurred_at, source, tenant, correlation_id, subject,
+data}`; `tenant` is the organisation, `correlation_id` the post's `Idempotency-Key`. Headers:
+
+```
+X-SocialFlow-Event-Id:  evt_…
+X-SocialFlow-Timestamp: <unix seconds>
+X-SocialFlow-Signature: v1=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+```
+
+Verify the signature over the raw body, refuse old timestamps, and dedupe on the event id: delivery is at least once.
+Treat an event as a reason to re-read the post (`GET /v1/posts/:id`), not as the record itself. Events are written in
+the same transaction as the change they report, retried with backoff (30 s doubling, capped at 6 h) on any non-2xx,
+and kept as dead after 10 attempts. Delivered events are pruned after 30 days. Without `WEBHOOK_URL`, no events are
+written.
+
 ## Set up the developer consoles
 
 Set `PUBLIC_URL` and `ENCRYPTION_KEY`, then run:
@@ -118,9 +146,9 @@ It prints exactly what to enter in each console: the LinkedIn products, redirect
 
 - **X:** it requests a real OAuth 1.0a request token. That proves the API key and secret, that OAuth 1.0a is
   enabled, and that the callback URL is registered exactly as this service sends it.
-- **LinkedIn:** it exchanges a deliberately invalid code. LinkedIn answers `invalid_client` only when the client id
-  or secret is wrong, so any other refusal proves them. The redirect URL is confirmed the first time you connect
-  an account.
+- **LinkedIn:** it asks LinkedIn to introspect a token that does not exist. LinkedIn checks the app first, so
+  a complaint about the token itself proves the client id and secret. The redirect URL and products
+  are confirmed the first time you connect an account.
 
 `doctor` exits non-zero on any FAIL line.
 
@@ -139,6 +167,11 @@ client to it, then `keys revoke <key_id>` the old one.
 
 Or with Docker: `docker build -t socialflow-lite . && docker run --env-file .env -p 8080:8080 -v sfl-data:/data socialflow-lite`
 (then `docker run --rm --env-file .env -v sfl-data:/data socialflow-lite keys create "Banyan"`).
+
+**Run exactly one instance per database**, and stop the old one before starting the new one: on startup, any post still
+marked as being published is closed as interrupted. Give it time to finish a publish in progress when stopping
+(`docker stop -t 120`, or `stop_grace_period: 120s` in Compose). To back up, stop it and copy the database file. Keep
+`ENCRYPTION_KEY` somewhere else: the tokens in the backup are unreadable without it.
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
@@ -164,6 +197,12 @@ A provider whose credentials are missing is reported as `provider_unavailable` o
 3. Run the live smoke test (Banyan US-037): connect your own LinkedIn and X, publish one post and one 2-post
    thread, read them back with `GET /v1/posts/:id`. Use Banyan's `npm run smoke:socialflow` (`--connect linkedin|x`, then `--publish`).
 4. Only then set `SOCIALFLOW_VERIFIED=true` in Banyan.
+
+## Project documents
+
+[Current state and findings](docs/architecture/current-state.md) · [Target state](docs/architecture/target-state.md) ·
+[Integrations](docs/integrations/capability-matrix.md) · [Monid](docs/integrations/monid.md) · [Decisions](docs/adr/README.md) ·
+[Backlog](docs/user-stories/backlog.md) · [Worklog](worklog.md)
 
 ## Security notes
 

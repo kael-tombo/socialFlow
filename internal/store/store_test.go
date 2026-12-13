@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -43,5 +44,35 @@ func TestKeyRotation(t *testing.T) {
 	keys, _ := st.ListKeys(ctx)
 	if len(keys) != 2 || !keys[0].Revoked || keys[1].Revoked {
 		t.Fatalf("keys: %+v", keys)
+	}
+}
+
+func TestOpenAddsRefreshColumnsToAnOlderDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The accounts table as the first release created it.
+	if _, err := old.Exec(`CREATE TABLE organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL);
+		CREATE TABLE accounts (id TEXT PRIMARY KEY, org_id TEXT NOT NULL, platform TEXT NOT NULL, external_id TEXT NOT NULL,
+		handle TEXT NOT NULL, status TEXT NOT NULL, token TEXT, token_expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+		UNIQUE (org_id, platform, external_id));
+		INSERT INTO organizations VALUES ('org_1', 'Banyan', '2026-11-01T00:00:00Z');
+		INSERT INTO accounts VALUES ('acc_1', 'org_1', 'linkedin', 'abc', 'Ada', 'active', 'sealed', NULL, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');`); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	for i := 0; i < 2; i++ { // opening twice must be harmless
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		a, err := st.Account(context.Background(), "org_1", "acc_1")
+		if err != nil || a.SealedRefresh != "" || a.SealedToken != "sealed" {
+			t.Fatalf("existing account after migration: %+v %v", a, err)
+		}
+		st.Close()
 	}
 }

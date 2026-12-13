@@ -1,6 +1,10 @@
 package providers
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,5 +38,21 @@ func TestLinkedInCommentaryEscaping(t *testing.T) {
 		if got := EncodeLinkedInCommentary(in); got != want {
 			t.Errorf("%q → %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A part that is live but whose id could not be saved must not look retryable: the retry would
+// resume from the last saved id and post that part again.
+func TestThreadPartThatCannotBeRecordedIsNotRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(201)
+		w.Write([]byte(`{"data":{"id":"t1"}}`))
+	}))
+	defer srv.Close()
+	x := &X{ConsumerKey: "ck", ConsumerSecret: "cs", APIBase: srv.URL, HTTP: srv.Client()}
+	_, err := x.PostThread(context.Background(), "t", "s", []string{"1/ a", "2/ b"}, nil, func([]string) error { return errors.New("disk full") })
+	var e *Error
+	if !errors.As(err, &e) || !e.OutcomeUnknown {
+		t.Fatalf("want an unknown outcome, got %v", err)
 	}
 }

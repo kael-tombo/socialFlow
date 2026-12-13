@@ -37,13 +37,14 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // execute claims the post (from the given statuses) and publishes it once.
 // If another caller holds the claim it returns the post as it stands.
 func (s *Server) execute(ctx context.Context, p store.Post, from ...string) (store.Post, error) {
-	claimed, err := s.Store.Claim(ctx, p.ID, from...)
+	claimed, ok, err := s.Store.Claim(ctx, p.ID, from...)
 	if err != nil {
 		return p, err
 	}
-	if !claimed {
+	if !ok {
 		return s.Store.Post(ctx, p.OrgID, p.ID)
 	}
+	p = claimed // never the caller's copy, which another attempt may have overtaken
 	// From here the outcome must be recorded even if the caller hangs up or the server is stopping.
 	// A provider may have accepted the post, and losing that fact is how a retry posts it twice.
 	recordCtx := context.WithoutCancel(ctx)
@@ -64,12 +65,12 @@ func (s *Server) execute(ctx context.Context, p store.Post, from ...string) (sto
 		if e.Code == providers.CodeAuthFailed && e.HTTPStatus == 401 {
 			_ = s.Store.SetAccountStatus(recordCtx, p.AccountID, "error")
 		}
-		s.Log.Warn("publish failed", "post", p.ID, "platform", p.Platform, "code", e.Code, "attempt", p.Attempts+1, "outcome_unknown", e.OutcomeUnknown)
+		s.Log.Warn("publish failed", "post", p.ID, "platform", p.Platform, "code", e.Code, "attempt", p.Attempts, "outcome_unknown", e.OutcomeUnknown)
 		switch {
 		case e.OutcomeUnknown:
 			err = s.Store.MarkFailed(recordCtx, p.ID, providers.CodeOutcomeUnknown, e.Message+": it may have gone out. Check the account; to send it again, use a new Idempotency-Key")
-		case e.Retryable() && slices.Contains(from, "scheduled") && p.Attempts+1 < maxScheduledAttempts:
-			next := time.Now().Add(scheduledRetryDelay(p.Attempts+1, e.RetryAfter))
+		case e.Retryable() && slices.Contains(from, "scheduled") && p.Attempts < maxScheduledAttempts:
+			next := time.Now().Add(scheduledRetryDelay(p.Attempts, e.RetryAfter))
 			s.Log.Info("scheduled post will retry", "post", p.ID, "at", next.UTC().Format(time.RFC3339))
 			err = s.Store.Reschedule(recordCtx, p.ID, next, e.Code, e.Message)
 		default:
@@ -149,7 +150,12 @@ func (s *Server) RunScheduler(ctx context.Context, every time.Duration) {
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	var lastRenew time.Time
 	for {
+		if time.Since(lastRenew) >= renewEvery {
+			s.hourly(ctx, time.Now())
+			lastRenew = time.Now()
+		}
 		s.Tick(ctx)
 		select {
 		case <-ctx.Done():
