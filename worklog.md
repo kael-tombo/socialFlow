@@ -47,3 +47,15 @@ invalid, so the check could never pass. It now uses token introspection, with te
 **Verified live.** Both apps' credentials are accepted; wrong ones are refused. No sign-in and no post was made.
 **Next.** Register the redirect URLs, confirm the two LinkedIn products, then connect an account. X apps and a public host
 are still missing.
+
+## 2026-12-14: first real post, and scoped API keys
+
+**Verified live.** One LinkedIn account connected and one approved post published from a local instance, on the first
+attempt. LinkedIn returned the permalink. The redirect URL was registered on the "Banyan" app only, so the local instance
+uses that app's credentials for now. X has still never been used live.
+**Changed (SF-02).** Keys carry `read`, `publish` or `manage`; each includes the ones before it. The check sits in the
+authentication step every REST route and MCP tool call passes through. Refusals are `403` with the existing `auth_failed`
+code, because Banyan's contract accepts a fixed list. Existing keys keep every right.
+**Tests.** Every route and every MCP tool, for every scope. With the check disabled, they fail.
+**Rollback.** The earlier build runs on the same database but ignores scopes, so revoke limited keys first.
+**Next.** SF-10 (a read key for the CB agent) or SF-04 to SF-06.

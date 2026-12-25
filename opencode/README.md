@@ -26,8 +26,9 @@ cd opencode && opencode                                  # the TUI opens on the 
 ```
 
 Nothing secret is written into `opencode.json`: the URL, key and model come from the environment (`{env:…}`), and
-the instructions from [`operator.md`](operator.md). Give the operator its **own** API key (`keys add <org_id>`), so
-you can revoke it without touching Banyan's.
+the instructions from [`operator.md`](operator.md). Give the operator its **own** API key (`keys add <org_id> publish`), so
+you can revoke it without touching Banyan's. With that scope SocialFlow Lite itself refuses to connect or disconnect
+accounts and does not list those two tools; with `read`, the operator can only look.
 
 ## What it may do
 
