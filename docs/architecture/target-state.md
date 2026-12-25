@@ -24,7 +24,7 @@ permission never replaces a SocialFlow key.
    ▲                                             │
    └── signed webhooks, at least once ───────────┘
  A person's own agent ── MCP, same API key ───▶ SocialFlow Lite
- CB agent platform ── read-only tools, later ─▶ SocialFlow Lite   (needs scoped keys first: SF-02)
+ CB agent platform ── read-only tools, later ─▶ SocialFlow Lite   (with a `read` key)
 ```
 
 REST between products, MCP for agents and signed webhooks for events are accepted (ADR-06, ADR-07). gRPC, a message

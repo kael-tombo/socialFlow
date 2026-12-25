@@ -3,7 +3,8 @@
 //	socialflow-lite serve                    start the API (default)
 //	socialflow-lite doctor [--offline]       what to enter in the LinkedIn and X consoles, and whether it works
 //	socialflow-lite keys create <name>       create an organisation and print its API key once
-//	socialflow-lite keys add <org_id>        issue another key for an organisation (rotation)
+//	socialflow-lite keys add <org_id> [scope]
+//	                                         issue another key for an organisation: read, publish or manage (default)
 //	socialflow-lite keys list                list keys (ids only; secrets are never stored)
 //	socialflow-lite keys revoke <key_id>     revoke one key by the id shown in keys list
 package main
@@ -32,7 +33,7 @@ const usage = `usage:
   socialflow-lite [serve]
   socialflow-lite doctor [--offline]
   socialflow-lite keys create <organisation name>
-  socialflow-lite keys add <org_id>
+  socialflow-lite keys add <org_id> [read|publish|manage]
   socialflow-lite keys list
   socialflow-lite keys revoke <key_id>`
 
@@ -48,7 +49,9 @@ func main() {
 	case len(args) == 3 && args[0] == "keys" && args[1] == "create":
 		err = createKey(args[2])
 	case len(args) == 3 && args[0] == "keys" && args[1] == "add":
-		err = addKey(args[2])
+		err = addKey(args[2], store.ScopeManage)
+	case len(args) == 4 && args[0] == "keys" && args[1] == "add":
+		err = addKey(args[2], store.Scope(args[3]))
 	case len(args) == 2 && args[0] == "keys" && args[1] == "list":
 		err = listKeys()
 	case len(args) == 3 && args[0] == "keys" && args[1] == "revoke":
@@ -98,16 +101,16 @@ func createKey(name string) error {
 	})
 }
 
-func addKey(orgID string) error {
+func addKey(orgID string, scope store.Scope) error {
 	return withStore(func(ctx context.Context, st *store.Store) error {
-		key, err := st.AddKey(ctx, orgID)
+		key, err := st.AddKey(ctx, orgID, scope)
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("no organisation %s (see keys list)", orgID)
 		}
 		if err != nil {
 			return err
 		}
-		fmt.Printf("api_key: %s\n\nStore it now. Switch the client to it, then revoke the old key with keys revoke.\n", key)
+		fmt.Printf("api_key: %s\nscope:   %s\n\nStore it now; only its hash is kept. If it replaces another key, switch the client to it, then revoke the old one with keys revoke.\n", key, scope)
 		return nil
 	})
 }
@@ -122,13 +125,13 @@ func listKeys() error {
 			fmt.Println("No keys. Create one with: socialflow-lite keys create <organisation name>")
 			return nil
 		}
-		fmt.Printf("%-14s %-28s %-30s %-9s %s\n", "KEY ID", "ORGANISATION", "ORG ID", "STATUS", "CREATED")
+		fmt.Printf("%-14s %-28s %-30s %-8s %-9s %s\n", "KEY ID", "ORGANISATION", "ORG ID", "SCOPE", "STATUS", "CREATED")
 		for _, k := range keys {
 			status := "active"
 			if k.Revoked {
 				status = "revoked"
 			}
-			fmt.Printf("%-14s %-28s %-30s %-9s %s\n", k.HashPrefix, truncate(k.OrgName, 28), k.OrgID, status, k.CreatedAt.Format("2006-01-02 15:04"))
+			fmt.Printf("%-14s %-28s %-30s %-8s %-9s %s\n", k.HashPrefix, truncate(k.OrgName, 28), k.OrgID, k.Scope, status, k.CreatedAt.Format("2006-01-02 15:04"))
 		}
 		return nil
 	})

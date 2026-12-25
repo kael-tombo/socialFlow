@@ -77,6 +77,8 @@ func (s *Store) migrate() error {
 		{"accounts", "refresh_expires_at", "TEXT"},
 		// The token expiry already reported as social.account.expiring, so it is sent once.
 		{"accounts", "expiry_notified_for", "TEXT"},
+		// What the key may do. Keys issued before scopes existed could do everything, and still can.
+		{"api_keys", "scope", "TEXT NOT NULL DEFAULT 'manage'"},
 	} {
 		if err := s.addColumn(c.table, c.column, c.def); err != nil {
 			return err
@@ -127,11 +129,33 @@ func ns(v string) sql.NullString { return sql.NullString{String: v, Valid: v != 
 
 // ───────── organisations and keys ─────────
 
-type Org struct{ ID, Name string }
+// Scope is what an API key may do. Each level includes the ones before it.
+type Scope string
 
-// CreateOrgWithKey creates an organisation and returns its first API key (shown once).
+const (
+	ScopeRead    Scope = "read"    // see accounts and posts
+	ScopePublish Scope = "publish" // and publish, schedule and cancel posts
+	ScopeManage  Scope = "manage"  // and connect and disconnect accounts
+)
+
+var scopeRank = map[Scope]int{ScopeRead: 1, ScopePublish: 2, ScopeManage: 3}
+
+func (s Scope) Valid() bool { return scopeRank[s] > 0 }
+
+// Allows reports whether a key with this scope may do what need requires. Unknown scopes allow nothing.
+func (s Scope) Allows(need Scope) bool {
+	return s.Valid() && need.Valid() && scopeRank[s] >= scopeRank[need]
+}
+
+// Org is an organisation, as seen through the API key that identified it.
+type Org struct {
+	ID, Name string
+	Scope    Scope
+}
+
+// CreateOrgWithKey creates an organisation and returns its first API key (shown once), which may do everything.
 func (s *Store) CreateOrgWithKey(ctx context.Context, name string) (Org, string, error) {
-	org := Org{ID: RandomID("org_"), Name: name}
+	org := Org{ID: RandomID("org_"), Name: name, Scope: ScopeManage}
 	key := NewAPIKey()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -141,7 +165,7 @@ func (s *Store) CreateOrgWithKey(ctx context.Context, name string) (Org, string,
 	if _, err := tx.ExecContext(ctx, `INSERT INTO organizations (id, name, created_at) VALUES (?, ?, ?)`, org.ID, name, now()); err != nil {
 		return Org{}, "", err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO api_keys (hash, org_id, created_at) VALUES (?, ?, ?)`, HashKey(key), org.ID, now()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO api_keys (hash, org_id, created_at, scope) VALUES (?, ?, ?, ?)`, HashKey(key), org.ID, now(), org.Scope); err != nil {
 		return Org{}, "", err
 	}
 	return org, key, tx.Commit()
@@ -149,8 +173,8 @@ func (s *Store) CreateOrgWithKey(ctx context.Context, name string) (Org, string,
 
 func (s *Store) OrgByKey(ctx context.Context, key string) (Org, error) {
 	var o Org
-	err := s.db.QueryRowContext(ctx, `SELECT o.id, o.name FROM api_keys k JOIN organizations o ON o.id = k.org_id
-		WHERE k.hash = ? AND k.revoked_at IS NULL`, HashKey(key)).Scan(&o.ID, &o.Name)
+	err := s.db.QueryRowContext(ctx, `SELECT o.id, o.name, k.scope FROM api_keys k JOIN organizations o ON o.id = k.org_id
+		WHERE k.hash = ? AND k.revoked_at IS NULL`, HashKey(key)).Scan(&o.ID, &o.Name, &o.Scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Org{}, ErrNotFound
 	}
@@ -541,13 +565,14 @@ func (s *Store) RecoverStuck(ctx context.Context, olderThan time.Duration) (int6
 
 type KeyInfo struct {
 	OrgID, OrgName, HashPrefix string
+	Scope                      Scope
 	CreatedAt                  time.Time
 	Revoked                    bool
 }
 
 // ListKeys returns every API key by organisation; the secret itself is never stored.
 func (s *Store) ListKeys(ctx context.Context) ([]KeyInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT o.id, o.name, k.hash, k.created_at, k.revoked_at FROM api_keys k
+	rows, err := s.db.QueryContext(ctx, `SELECT o.id, o.name, k.hash, k.scope, k.created_at, k.revoked_at FROM api_keys k
 		JOIN organizations o ON o.id = k.org_id ORDER BY k.created_at`)
 	if err != nil {
 		return nil, err
@@ -558,7 +583,7 @@ func (s *Store) ListKeys(ctx context.Context) ([]KeyInfo, error) {
 		var k KeyInfo
 		var hash string
 		var created, revoked sql.NullString
-		if err := rows.Scan(&k.OrgID, &k.OrgName, &hash, &created, &revoked); err != nil {
+		if err := rows.Scan(&k.OrgID, &k.OrgName, &hash, &k.Scope, &created, &revoked); err != nil {
 			return nil, err
 		}
 		k.HashPrefix, k.Revoked = hash[:12], revoked.Valid
@@ -600,7 +625,10 @@ func (s *Store) RevokeKey(ctx context.Context, prefix string) (KeyInfo, error) {
 }
 
 // AddKey issues an additional key for an existing organisation (rotation: add, switch, then revoke the old).
-func (s *Store) AddKey(ctx context.Context, orgID string) (string, error) {
+func (s *Store) AddKey(ctx context.Context, orgID string, scope Scope) (string, error) {
+	if !scope.Valid() {
+		return "", fmt.Errorf("unknown scope %q: use read, publish or manage", scope)
+	}
 	var exists int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM organizations WHERE id = ?`, orgID).Scan(&exists); err != nil {
 		return "", err
@@ -609,7 +637,7 @@ func (s *Store) AddKey(ctx context.Context, orgID string) (string, error) {
 		return "", ErrNotFound
 	}
 	key := NewAPIKey()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO api_keys (hash, org_id, created_at) VALUES (?, ?, ?)`, HashKey(key), orgID, now())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO api_keys (hash, org_id, created_at, scope) VALUES (?, ?, ?, ?)`, HashKey(key), orgID, now(), scope)
 	return key, err
 }
 

@@ -33,13 +33,13 @@ Upstream is ~7,800 files across a Go server, a web app, mobile, CLI and docs. Th
 
 ## API
 
-All `/v1` routes need `Authorization: Bearer <api key>`. Errors are always
+All `/v1` routes need `Authorization: Bearer <api key>`, with a [scope](#run-it) that covers the route. Errors are always
 `{"error":{"code":"…","message":"…"}}` with code one of `auth_failed`, `revoked`, `rate_limited`,
 `unsupported_format`, `validation`, `not_found`, `provider_unavailable`.
 
 | Contract | Route | Notes |
 | --- | --- | --- |
-| C1 | `GET /v1/me` | `{organization_id, name}` |
+| C1 | `GET /v1/me` | `{organization_id, name, scope}`; scope `read` \| `publish` \| `manage` |
 | C2 | `POST /v1/accounts/connect` `{platform}` | `{connect_url, expires_at}` — send the founder's browser there; single use, 30 min |
 | C3 | `GET /v1/accounts` | `{accounts:[{id, platform, handle, status, capabilities, token_expires_at}]}`; status `active` \| `error` (reconnect; also shown as soon as a token expires) \| `revoked`. `token_expires_at` is null for X |
 | C4 | `GET /v1/accounts/:id/capabilities` | `{publish, schedule, analytics, formats, max_length}` |
@@ -165,6 +165,18 @@ go build -o socialflow-lite ./cmd/socialflow-lite
 Keys: `keys list` shows key ids (never secrets). To rotate, run `keys add <org_id>` for a second key, switch the
 client to it, then `keys revoke <key_id>` the old one.
 
+Give each client the least it needs: `keys add <org_id> read`, `publish` or `manage`.
+
+| Scope | May |
+| --- | --- |
+| `read` | See the organisation, its accounts and its posts |
+| `publish` | Also publish, schedule and cancel posts |
+| `manage` | Also connect and disconnect accounts. The default, and what keys issued before scopes existed have |
+
+Anything more answers `403 auth_failed`, over REST and MCP alike, and `tools/list` shows only the tools the key may
+call. Banyan connects accounts, so its key needs `manage`. **Before going back to a build without scopes, revoke the
+`read` and `publish` keys:** that build ignores the scope and lets every key do everything.
+
 Or with Docker: `docker build -t socialflow-lite . && docker run --env-file .env -p 8080:8080 -v sfl-data:/data socialflow-lite`
 (then `docker run --rm --env-file .env -v sfl-data:/data socialflow-lite keys create "Banyan"`).
 
@@ -209,6 +221,7 @@ A provider whose credentials are missing is reported as `provider_unavailable` o
 - The `connect_url` is a bearer capability: anyone holding it in its 30 minutes can attach *their* account to
   the organisation. Deliver it only to the signed-in founder's browser.
 - API keys are shown once and stored as SHA-256 hashes. Rotate them with `keys add` and `keys revoke`.
+- Give agents a `read` key, or `publish` if they must post. The service enforces the scope, whatever the agent is told.
 - Provider responses are never echoed in full; errors carry a short reason at most. Tokens never appear in logs.
 - No built-in rate limiting on the API: it is meant to sit behind Banyan, not on the open internet for
   arbitrary clients.

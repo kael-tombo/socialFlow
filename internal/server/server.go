@@ -41,19 +41,20 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 
-	// Contract operations (Bearer API key).
-	mux.Handle("GET /v1/me", s.auth(s.me))                                   // C1
-	mux.Handle("POST /v1/accounts/connect", s.auth(s.connect))               // C2
-	mux.Handle("GET /v1/accounts", s.auth(s.accounts))                       // C3
-	mux.Handle("GET /v1/accounts/{id}/capabilities", s.auth(s.capabilities)) // C4
-	mux.Handle("POST /v1/posts", s.auth(s.createPost))                       // C5, C6
-	mux.Handle("DELETE /v1/posts/{id}", s.auth(s.cancelPost))                // C8: cancel a scheduled post
-	mux.Handle("GET /v1/posts/{id}", s.auth(s.getPost))                      // C7
-	mux.Handle("GET /v1/posts/{id}/analytics", s.auth(s.analytics))          // C9
-	mux.Handle("DELETE /v1/accounts/{id}", s.auth(s.revoke))                 // C10
+	// Contract operations (Bearer API key), each with the least scope a key needs to call it.
+	mux.Handle("GET /v1/me", s.auth(store.ScopeRead, s.me))                                   // C1
+	mux.Handle("POST /v1/accounts/connect", s.auth(store.ScopeManage, s.connect))             // C2
+	mux.Handle("GET /v1/accounts", s.auth(store.ScopeRead, s.accounts))                       // C3
+	mux.Handle("GET /v1/accounts/{id}/capabilities", s.auth(store.ScopeRead, s.capabilities)) // C4
+	mux.Handle("POST /v1/posts", s.auth(store.ScopePublish, s.createPost))                    // C5, C6
+	mux.Handle("DELETE /v1/posts/{id}", s.auth(store.ScopePublish, s.cancelPost))             // C8: cancel a scheduled post
+	mux.Handle("GET /v1/posts/{id}", s.auth(store.ScopeRead, s.getPost))                      // C7
+	mux.Handle("GET /v1/posts/{id}/analytics", s.auth(store.ScopeRead, s.analytics))          // C9
+	mux.Handle("DELETE /v1/accounts/{id}", s.auth(store.ScopeManage, s.revoke))               // C10
 
 	// The same operations as MCP tools (Model Context Protocol, Streamable HTTP, stateless).
-	mux.Handle("POST /mcp", s.auth(s.mcp))
+	// Any key may connect; each tool call is checked by the route it mirrors.
+	mux.Handle("POST /mcp", s.auth(store.ScopeRead, s.mcp))
 
 	// Browser-facing connect flow (the connect_url is a single-use capability).
 	mux.HandleFunc("GET /connect/{id}", s.connectRedirect)
@@ -69,7 +70,7 @@ type ctxKey struct{}
 
 func orgFrom(r *http.Request) store.Org { return r.Context().Value(ctxKey{}).(store.Org) }
 
-func (s *Server) auth(h http.HandlerFunc) http.Handler {
+func (s *Server) auth(need store.Scope, h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || strings.TrimSpace(key) == "" {
@@ -82,6 +83,10 @@ func (s *Server) auth(h http.HandlerFunc) http.Handler {
 			return
 		}
 		noteOrg(r.Context(), org.ID)
+		if !org.Scope.Allows(need) {
+			writeErr(w, 403, providers.CodeAuthFailed, "This API key has the "+string(org.Scope)+" scope; this needs "+string(need)+".")
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, org)))
 	})
@@ -126,7 +131,7 @@ func (s *Server) provider(platform string) (configured bool, caps providers.Capa
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	org := orgFrom(r)
-	writeJSON(w, 200, map[string]string{"organization_id": org.ID, "name": org.Name})
+	writeJSON(w, 200, map[string]string{"organization_id": org.ID, "name": org.Name, "scope": string(org.Scope)})
 }
 
 func (s *Server) connect(w http.ResponseWriter, r *http.Request) {

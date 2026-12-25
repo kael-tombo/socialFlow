@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/kael-tombo/socialflow-lite/internal/store"
 )
 
 // MCP: the same operations as the REST contract (C1–C10), exposed as Model
@@ -32,6 +34,7 @@ type mcpTool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations map[string]any `json:"annotations"`
+	scope       store.Scope    // least scope that may call it; the mirrored REST route enforces it
 	method      string
 	path        func(args map[string]any) (string, bool)
 	body        func(args map[string]any) map[string]any
@@ -88,30 +91,35 @@ func idempotency(a map[string]any) map[string]string {
 
 var mcpTools = []mcpTool{
 	{
-		Name: "whoami", Title: "Who am I", Description: "The organisation this API key belongs to (C1).",
+		scope: store.ScopeRead,
+		Name:  "whoami", Title: "Who am I", Description: "The organisation this API key belongs to, and its scope: read, publish or manage (C1).",
 		InputSchema: obj(map[string]any{}), Annotations: map[string]any{"readOnlyHint": true, "openWorldHint": false},
 		method: http.MethodGet, path: fixed("/v1/me"),
 	},
 	{
-		Name: "list_accounts", Title: "List connected accounts",
+		scope: store.ScopeRead,
+		Name:  "list_accounts", Title: "List connected accounts",
 		Description: "Connected LinkedIn and X accounts with status (active | error = reconnect | revoked), capabilities and token expiry (C3).",
 		InputSchema: obj(map[string]any{}), Annotations: map[string]any{"readOnlyHint": true, "openWorldHint": false},
 		method: http.MethodGet, path: fixed("/v1/accounts"),
 	},
 	{
-		Name: "get_account_capabilities", Title: "Account capabilities", Description: "What one account can do: publish, schedule, analytics, formats, max length (C4).",
+		scope: store.ScopeRead,
+		Name:  "get_account_capabilities", Title: "Account capabilities", Description: "What one account can do: publish, schedule, analytics, formats, max length (C4).",
 		InputSchema: obj(map[string]any{"account_id": pString}, "account_id"), Annotations: map[string]any{"readOnlyHint": true, "openWorldHint": false},
 		method: http.MethodGet, path: pathParam("/v1/accounts/", "account_id", "/capabilities"),
 	},
 	{
-		Name: "start_account_connection", Title: "Start connecting an account",
+		scope: store.ScopeManage,
+		Name:  "start_account_connection", Title: "Start connecting an account",
 		Description: "Returns a single-use connect_url (30 minutes) for a person to open and sign in to LinkedIn or X. Only a human can complete it (C2).",
 		InputSchema: obj(map[string]any{"platform": pChannel}, "platform"), Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
 		method: http.MethodPost, path: fixed("/v1/accounts/connect"),
 		body: func(a map[string]any) map[string]any { return map[string]any{"platform": str(a, "platform")} },
 	},
 	{
-		Name: "publish_post", Title: "Publish an approved post now",
+		scope: store.ScopePublish,
+		Name:  "publish_post", Title: "Publish an approved post now",
 		Description: "Publishes text that a human has approved to LinkedIn or X, under that person's account (C5). Do not call it for unapproved copy. " +
 			"status \"published\" means the platform confirmed it; a 429 or 502 status means retry later with the same idempotency_key.",
 		InputSchema: obj(map[string]any{"channel": pChannel, "text": pText, "account_id": pAccount, "idempotency_key": pIdempotency}, "channel", "text", "idempotency_key"),
@@ -119,25 +127,29 @@ var mcpTools = []mcpTool{
 		method:      http.MethodPost, path: fixed("/v1/posts"), body: postBody, header: idempotency,
 	},
 	{
-		Name: "schedule_post", Title: "Schedule an approved post",
+		scope: store.ScopePublish,
+		Name:  "schedule_post", Title: "Schedule an approved post",
 		Description: "Schedules approved text for a future time (RFC 3339 with offset); SocialFlow Lite publishes it then (C6). Same approval rule as publish_post.",
 		InputSchema: obj(map[string]any{"channel": pChannel, "text": pText, "scheduled_at": map[string]any{"type": "string", "format": "date-time"}, "account_id": pAccount, "idempotency_key": pIdempotency}, "channel", "text", "scheduled_at", "idempotency_key"),
 		Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true},
 		method:      http.MethodPost, path: fixed("/v1/posts"), body: postBody, header: idempotency,
 	},
 	{
-		Name: "get_post_status", Title: "Post status", Description: "queued | scheduled | published | failed, with the live URL and the error if any (C7).",
+		scope: store.ScopeRead,
+		Name:  "get_post_status", Title: "Post status", Description: "queued | scheduled | published | failed, with the live URL and the error if any (C7).",
 		InputSchema: obj(map[string]any{"post_id": pString}, "post_id"), Annotations: map[string]any{"readOnlyHint": true, "openWorldHint": false},
 		method: http.MethodGet, path: pathParam("/v1/posts/", "post_id", ""),
 	},
 	{
-		Name: "cancel_post", Title: "Cancel a scheduled post",
+		scope: store.ScopePublish,
+		Name:  "cancel_post", Title: "Cancel a scheduled post",
 		Description: "Stops a scheduled (or failed) post before it goes out (C8). A post already published cannot be cancelled here.",
 		InputSchema: obj(map[string]any{"post_id": pString}, "post_id"), Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
 		method: http.MethodDelete, path: pathParam("/v1/posts/", "post_id", ""),
 	},
 	{
-		Name: "disconnect_account", Title: "Disconnect an account",
+		scope: store.ScopeManage,
+		Name:  "disconnect_account", Title: "Disconnect an account",
 		Description: "Revokes an account: its token is destroyed here and revocation is requested from the platform (C10). Publishing to it stops until a person reconnects.",
 		InputSchema: obj(map[string]any{"account_id": pString}, "account_id"), Annotations: map[string]any{"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true},
 		method: http.MethodDelete, path: pathParam("/v1/accounts/", "account_id", ""),
@@ -201,7 +213,14 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		rpcReply(w, req.ID, map[string]any{}, nil)
 	case "tools/list":
-		rpcReply(w, req.ID, map[string]any{"tools": mcpTools}, nil)
+		// Only the tools this key may call, so an agent is not offered what will be refused.
+		tools := []mcpTool{}
+		for _, t := range mcpTools {
+			if orgFrom(r).Scope.Allows(t.scope) {
+				tools = append(tools, t)
+			}
+		}
+		rpcReply(w, req.ID, map[string]any{"tools": tools}, nil)
 	case "tools/call":
 		var p struct {
 			Name      string         `json:"name"`
