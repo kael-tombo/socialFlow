@@ -396,6 +396,12 @@ func TestValidationAndUnsupported(t *testing.T) {
 	if r := e.call("POST", "/v1/posts", e.key, map[string]string{"channel": "x", "text": strings.Repeat("a", 281)}, postKey("auto-5")); r.status != 422 || errCode(r) != "unsupported_format" {
 		t.Fatalf("long tweet: %d %s", r.status, r.raw)
 	}
+	// X counts these characters as two, so 141 are too many, and the first post must not go out alone.
+	for key, part := range map[string]string{"auto-ja": strings.Repeat("あ", 141), "auto-emoji": strings.Repeat("🚀", 141)} {
+		if r := e.call("POST", "/v1/posts", e.key, map[string]string{"channel": "x", "text": "1/ one\n\n2/ " + part}, postKey(key)); r.status != 422 || errCode(r) != "unsupported_format" {
+			t.Fatalf("%s: %d %s", key, r.status, r.raw)
+		}
+	}
 	if r := e.call("POST", "/v1/posts", e.key, map[string]string{"channel": "linkedin", "text": "no account"}, postKey("auto-6")); r.status != 422 || errCode(r) != "validation" {
 		t.Fatalf("no linkedin account: %d %s", r.status, r.raw)
 	}

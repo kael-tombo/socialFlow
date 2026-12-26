@@ -6,7 +6,7 @@ platform.**
 | Operation | LinkedIn (personal) | X |
 | --- | --- | --- |
 | Sign-in | OAuth 2.0, `openid profile w_member_social` | OAuth 1.0a user context |
-| Publish text | Built, 3,000 characters | Built, 280 per post (see finding F7) |
+| Publish text | Built, 3,000 characters | Built, 280 per post by X's own count: a link is 23, an emoji or a Chinese, Japanese or Korean character is 2 |
 | Threads | No | Built; resumes after a failure |
 | Schedule, cancel | Built, by SocialFlow | Built, by SocialFlow |
 | Token renewal | Built; works only if LinkedIn has approved the app for refresh tokens, otherwise reconnect about every 60 days | Not needed |

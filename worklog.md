@@ -59,3 +59,16 @@ code, because Banyan's contract accepts a fixed list. Existing keys keep every r
 **Tests.** Every route and every MCP tool, for every scope. With the check disabled, they fail.
 **Rollback.** The earlier build runs on the same database but ignores scopes, so revoke limited keys first.
 **Next.** SF-10 (a read key for the CB agent) or SF-04 to SF-06.
+
+## 2026-12-26: X post length (SF-04)
+
+**Changed.** `internal/xtext` counts a post the way X's published `twitter-text` 3.1.0 does: a link is 23, an emoji or a
+Chinese, Japanese or Korean character is 2, and text is normalized first. A thread with a part that is too long is refused
+when it is created, and again just before its first part is sent, because a thread scheduled earlier was accepted under the
+old count.
+**Checked.** The sandbox had no Go toolchain, so the code ran in a Go interpreter (yaegi). 73 recorded answers from X's
+package match, and so did 6,000 random posts.
+**Not run.** `go build`, `go vet`, `go test`, the server tests, X itself. CI must pass before merging.
+**Limits.** Emoji sequences newer than the list in X's package (twemoji-parser 11.0.2) count as their parts, so such a post can be
+refused here although X might take it. To renew the tables, see `scripts/xlength`.
+**Next.** SF-05 or SF-06.

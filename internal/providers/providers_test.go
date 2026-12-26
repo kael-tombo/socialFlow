@@ -27,6 +27,26 @@ func TestXLengthCountsURLsAs23(t *testing.T) {
 	}
 }
 
+// Nothing of a thread may go live when a later part is too long, also for a thread stored earlier.
+func TestThreadWithAPartTooLongForXPostsNothing(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(201)
+		w.Write([]byte(`{"data":{"id":"t1"}}`))
+	}))
+	defer srv.Close()
+	x := &X{ConsumerKey: "ck", ConsumerSecret: "cs", APIBase: srv.URL, HTTP: srv.Client()}
+	_, err := x.PostThread(context.Background(), "t", "s", []string{"1/ a", strings.Repeat("あ", 141)}, nil, nil)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeUnsupportedFormat || e.Retryable() || e.OutcomeUnknown {
+		t.Fatalf("want unsupported_format, got %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("X was called %d times", calls)
+	}
+}
+
 func TestLinkedInCommentaryEscaping(t *testing.T) {
 	cases := map[string]string{
 		"Hello (world) #launch":        `Hello \(world\) {hashtag|\#|launch}`,
