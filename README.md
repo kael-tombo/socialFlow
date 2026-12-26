@@ -56,6 +56,8 @@ All `/v1` routes need `Authorization: Bearer <api key>`, with a [scope](#run-it)
 - `201` + `status: "failed"` — a permanent failure (`auth_failed`, `validation`, …). Fix the cause, then retry.
 - `429 rate_limited` (with `Retry-After`) or `502 provider_unavailable` — transient. **Retry with the same
   `Idempotency-Key`**: the post resumes (a thread continues from the next post).
+- `422 unsupported_format` — the post, or any post of a thread, is too long. Nothing was posted. Length on X is counted
+  as X counts it: a link is 23, an emoji or a Chinese, Japanese or Korean character is 2, most others 1.
 - `200` — the key was seen before; the stored post is returned, even if the account has since been disconnected.
   A reused key with a different body is `422`.
 - Without `account_id`, the single active account for `channel` is used.

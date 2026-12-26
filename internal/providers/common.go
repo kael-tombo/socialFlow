@@ -13,7 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
+
+	"github.com/kael-tombo/socialflow-lite/internal/xtext"
 )
 
 // Error codes are the contract's error vocabulary (Banyan contract.ts errorResponse).
@@ -160,7 +161,6 @@ func retryAfter(h http.Header) time.Duration {
 var (
 	paragraphBreak = regexp.MustCompile(`\n\s*\n`)
 	threadNumber   = regexp.MustCompile(`^\s*1\s*/`)
-	urlPattern     = regexp.MustCompile(`https?://\S+`)
 )
 
 // SplitThread turns Banyan's thread format (blank-line separated posts, the
@@ -180,8 +180,6 @@ func SplitThread(text string) []string {
 	return []string{text}
 }
 
-// XLength approximates X's weighted length: every URL counts as 23.
-func XLength(s string) int {
-	n := utf8.RuneCountInString(urlPattern.ReplaceAllString(s, ""))
-	return n + 23*len(urlPattern.FindAllString(s, -1))
-}
+// XLength is the length X gives a post: links count as 23, emoji and Chinese, Japanese and Korean
+// characters as 2.
+func XLength(s string) int { return xtext.Length(s) }

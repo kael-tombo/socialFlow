@@ -110,7 +110,7 @@ func ValidateThread(parts []string) *Error {
 			return Errf(CodeValidation, "post %d of the thread is empty", i+1)
 		}
 		if n := XLength(p); n > XMaxLength {
-			return Errf(CodeUnsupportedFormat, "post %d of the thread is %d characters; X allows %d", i+1, n, XMaxLength)
+			return Errf(CodeUnsupportedFormat, "post %d of the thread counts as %d characters on X, which allows %d; a link counts as 23, an emoji or a Chinese, Japanese or Korean character as 2", i+1, n, XMaxLength)
 		}
 	}
 	return nil
@@ -120,6 +120,12 @@ func ValidateThread(parts []string) *Error {
 // holds ids already posted by an earlier attempt, so a retry resumes rather
 // than reposting; progress is called after every successful post.
 func (x *X) PostThread(ctx context.Context, tok, sec string, parts, done []string, progress func([]string) error) ([]string, error) {
+	if len(done) == 0 {
+		// A post scheduled before the length rule changed was accepted under the old one.
+		if err := ValidateThread(parts); err != nil {
+			return nil, err
+		}
+	}
 	ids := append([]string(nil), done...)
 	for i := len(ids); i < len(parts); i++ {
 		payload := map[string]any{"text": parts[i]}

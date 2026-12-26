@@ -43,7 +43,7 @@ Python-to-Go stages therefore have no work in them.
 | F4 | High before agents get keys | **API keys had no scopes.** Every key could publish and disconnect accounts. The limits on the OpenCode operator lived only in OpenCode's configuration | Fixed 2026-12-14 (SF-02): keys carry `read`, `publish` or `manage` |
 | F5 | Medium | **500, 502 and 503 on a create are retried as if nothing was posted.** Only 504 is treated as unknown. A platform that posts and then answers 5xx would get a duplicate | Open: SF-03 |
 | F6 | Medium | **Only one process may run per database.** At startup every post marked `queued` is closed as interrupted, including one another instance is publishing at that moment, for example during an overlapping deploy | Documented in the README; SF-05 |
-| F7 | Medium | **X length counts every character as one.** X counts many, including emoji and Chinese, Japanese and Korean text, as two. Such a post passes here and is refused by X, possibly halfway through a thread | Open: SF-04. From X's published counting rules, not tested live |
+| F7 | Medium | **X length counts every character as one.** X counts many, including emoji and Chinese, Japanese and Korean text, as two. Such a post passes here and is refused by X, possibly halfway through a thread | Fixed (SF-04): counted as X's published `twitter-text` 3.1.0 does. Not tested live |
 | F8 | Medium | **The connect link does not say which organisation it is for.** Whoever opens it attaches their own account to that organisation | Open: SF-06 |
 | F9 | Medium | **No alerts or metrics.** Failed posts and dead webhook events are visible only in logs and the database | Open: SF-07 |
 | F10 | Low | A post whose final status could not be saved stays `queued` until the next restart | Open: SF-05 |
